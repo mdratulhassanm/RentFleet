@@ -10,6 +10,33 @@ async function start(){server=spawn(process.execPath,['server.js'],{cwd:root,env
 async function stop(){if(client&&client.exitCode===null){const p=client;client=null;await new Promise(r=>{p.once('exit',r);p.kill();});}if(server&&server.exitCode===null){const p=server;server=null;await new Promise(r=>{p.once('exit',r);p.kill();});}}
 test('Separated customer portal and admin API',async t=>{await start();try{let owner,a,b,vid,bid;await t.test('separate public pages and assets',async()=>{assert.match(check(200,await req('/')),/Good to go/);assert.match(check(200,await req('/admin')),/Fleet operations|Administration/);check(200,await req('/customer/app.js'));check(200,await req('/admin/app.js'));check(404,await req('/server.js'));check(404,await req('/data/test.sqlite'));check(401,await req('/api/customer/bookings'));check(401,await req('/api/vehicles'));});
 await t.test('admin seeds real vehicle, public listing protects private fields',async()=>{const o=await req('/api/setup','POST',{name:'Owner',email:'owner@example.test',password:'OwnerPass123!'});check(201,o);owner=o.cookie;vid=check(201,await req('/api/vehicles','POST',{registration:'PRIVATE-PLATE',make:'Toyota',model:'Axio',year:2022,category:'Sedan',daily_rate:2400,notes:'private maintenance note'},owner)).id;const v=check(200,await req('/api/customer/vehicles')).items[0];assert.equal(v.id,vid);assert.equal(v.daily_rate,2400);assert.equal(v.registration,undefined);assert.equal(v.notes,undefined);assert.equal(v.odometer,undefined);});
+await t.test('photo caching, replacement and removal through the client proxy',async()=>{
+ const endpoint='/api/vehicles/'+vid;
+ const image=clientBase+'/api/customer/vehicles/'+vid+'/image';
+ const listing=async()=>check(200,await req('/api/customer/vehicles')).items[0];
+ const upload=async value=>check(200,await req(endpoint,'PATCH',{photo_data:value},owner));
+ // Small JPEG-shaped buffers exercise byte transport and cache validation.
+ const jpeg=n=>Buffer.from([255,216,255,n,255,217]);
+ await upload('data:image/jpeg;base64,'+jpeg(1).toString('base64'));
+ const first=await listing();
+ assert.ok(first.photo_version);
+ assert.equal(first.photo_data,undefined);
+ const path=image+'?v='+first.photo_version;
+ const response=await fetch(path);
+ assert.match(response.headers.get('cache-control'),/max-age=86400/);
+ assert.deepEqual(Buffer.from(await response.arrayBuffer()),jpeg(1));
+ const headers={'If-None-Match':response.headers.get('etag')};
+ assert.equal((await fetch(path,{headers})).status,304);
+ await upload('data:image/jpeg;base64,'+jpeg(2).toString('base64'));
+ const second=await listing();
+ assert.notEqual(second.photo_version,first.photo_version);
+ const updated=await fetch(image+'?v='+second.photo_version,{headers});
+ assert.equal(updated.status,200);
+ assert.deepEqual(Buffer.from(await updated.arrayBuffer()),jpeg(2));
+ await upload('');
+ assert.equal((await listing()).has_image,false);
+ assert.equal((await fetch(image)).status,404);
+});
 await t.test('customer signup, independent cookies, role isolation and CSRF',async()=>{const create=async (name)=>req('/api/customer/signup','POST',{name,email:`${name}@example.test`,password:'CustomerPass123!',phone:'01700000000',role:'owner'});const ar=await create('Alice');check(201,ar);a=ar.cookie;assert.match(a,/^rf_customer=/);const br=await create('Bob');check(201,br);b=br.cookie;check(409,await create('Alice'));check(401,await req('/api/dashboard','GET',undefined,a));check(401,await req('/api/vehicles','POST',{make:'Fake'},a));check(401,await req('/api/customer/me','GET',undefined,owner));check(401,await req('/api/login','POST',{email:'Alice@example.test',password:'CustomerPass123!'}));check(403,await req('/api/customer/me','PATCH',{name:'Bad'},a,'https://evil.example'));check(200,await req('/api/customer/me','GET',undefined,a));});
 await t.test('server-side prices, reservation and double booking prevention',async()=>{const booking={vehicle_id:vid,start_date:day(2),end_date:day(5),base_amount:1,customer_id:999};const list=check(200,await req(`/api/customer/vehicles?start=${day(2)}&end=${day(5)}`));assert.equal(list.items.length,1);check(400,await req('/api/customer/bookings','POST',{...booking,start_date:day(-1)},a));const v=check(201,await req('/api/customer/bookings','POST',booking,a));bid=v.id;assert.equal(v.base_amount,7200);check(409,await req('/api/customer/bookings','POST',booking,b));assert.equal(check(200,await req(`/api/customer/vehicles?start=${day(2)}&end=${day(5)}`)).items.length,0);const adm=check(200,await req('/api/bookings','GET',undefined,owner)).items[0];assert.equal(adm.customer_name,'Alice');assert.equal(adm.base_amount,7200);});
 await t.test('own bookings only, paid cancellation blocked, admin lifecycle reflected',async()=>{assert.equal(check(200,await req('/api/customer/bookings','GET',undefined,b)).items.length,0);check(404,await req(`/api/customer/bookings/${bid}/cancel`,'POST',{},b));assert.equal(check(200,await req('/api/customer/bookings','GET',undefined,a)).items.length,1);check(201,await req('/api/payments','POST',{booking_id:bid,amount:1000,method:'cash'},owner));check(409,await req(`/api/customer/bookings/${bid}/cancel`,'POST',{},a));check(200,await req(`/api/bookings/${bid}/checkout`,'POST',{odometer:0},owner));check(200,await req(`/api/bookings/${bid}/return`,'POST',{odometer:20,extra_charges:100},owner));const v=check(200,await req('/api/customer/bookings','GET',undefined,a)).items[0];assert.equal(v.status,'completed');assert.equal(v.paid,1000);assert.equal(v.extra_charges,100);});

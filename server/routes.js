@@ -31,21 +31,27 @@ function requireOwner(u){if(u.role!=='owner')err('Owner permission required',403
 function vehicleForm(b,prev){const registration=required(b.registration??prev?.registration,'Registration',32).toUpperCase();const make=required(b.make??prev?.make,'Make',80);const model=required(b.model??prev?.model,'Model',80);const year=int(b.year??prev?.year,'Year',1980,2100);const category=required(b.category??prev?.category,'Category',50);const daily_rate=num(b.daily_rate??prev?.daily_rate,'Daily rate');const odometer=int(b.odometer??prev?.odometer??0,'Odometer');if(prev)need(odometer>=prev.odometer,'Odometer cannot decrease');const status=s(b.status??prev?.status??'available');need(['available','out_of_service'].includes(status),'Invalid availability status');const notes=s(b.notes??prev?.notes,1000);return{registration,make,model,year,category,daily_rate,odometer,status,notes};}
 function photoFields(b){
   if(!Object.prototype.hasOwnProperty.call(b,'photo_data'))return {};
-  if(b.photo_data==='')return {photo_data:'',has_image:false};
+  if(b.photo_data==='')return {photo_data:'',has_image:false,photo_version:null};
   const value=b.photo_data;
   need(typeof value==='string'&&value.length<=330000,'Vehicle photo must be at most 240 KB');
   const match=/^data:image\/jpeg;base64,([A-Za-z0-9+/]+={0,2})$/.exec(value);
   need(match,'Upload a valid JPEG vehicle photo');
   const bytes=Buffer.from(match[1],'base64');
   need(bytes.length>=4&&bytes.length<=240*1024&&bytes.toString('base64')===match[1]&&bytes[0]===255&&bytes[1]===216&&bytes[2]===255&&bytes[bytes.length-2]===255&&bytes[bytes.length-1]===217,'Invalid JPEG or photo exceeds 240 KB');
-  return {photo_data:value,has_image:true};
+  return {photo_data:value,has_image:true,photo_version:crypto.createHash('sha256').update(value).digest('hex').slice(0,24)};
 }
 function customerForm(b,prev){return{name:required(b.name??prev?.name,'Customer name',160),phone:required(b.phone??prev?.phone,'Phone',40),email:s(b.email??prev?.email,254),license:s(b.license??prev?.license,120),address:s(b.address??prev?.address,300)};}
 async function bookingRows(){return (await repo.bookingRows());}
 async function bookingRow(bookingId){return (await repo.bookingRow(bookingId));}
 async function availability(vehicleId,start,end,exceptBookingId=0){const conflict=(await repo.one('bookings',{vehicle_id:vehicleId,status:{$in:['reserved','active']},id:{$ne:exceptBookingId},start_date:{$lt:end},end_date:{$gt:start}}));return conflict;}
 async function inService(vehicleId){return Boolean((await repo.one('maintenance',{vehicle_id:vehicleId,status:'in_progress'})));}
-async function dashboard(){const vehicles=await repo.list('vehicles',{}, {id:-1});const bookings=await repo.bookingRows();const customers=await repo.count('customers');const today=isoDay();const rentals=bookings.filter(b=>b.status==='active');const reserved=bookings.filter(b=>b.status==='reserved');const serviceIds=new Set((await repo.list('maintenance',{status:'in_progress'})).map(m=>m.vehicle_id));const available=vehicles.filter(v=>v.status==='available'&&!rentals.some(b=>b.vehicle_id===v.id)&&!serviceIds.has(v.id)).length;const month=today.slice(0,7);const payments=await repo.list('payments');const sumMonth=key=>payments.filter(p=>p.paid_at.startsWith(key)).reduce((sum,p)=>sum+p.amount,0);const outstanding=bookings.filter(b=>b.status!=='cancelled').reduce((sum,b)=>sum+Math.max(0,b.base_amount+b.extra_charges-b.paid),0);const maintenance=await repo.count('maintenance',{status:{$ne:'done'}});const series=[];for(let i=5;i>=0;i--){const d=new Date(Date.UTC(Number(today.slice(0,4)),Number(today.slice(5,7))-1-i,1));const key=d.toISOString().slice(0,7);series.push({month:key,revenue:sumMonth(key)});}return{vehicles:vehicles.length,available,on_rent:rentals.length,upcoming:reserved.length,customers,revenue_month:sumMonth(month),outstanding,maintenance_open:maintenance,series,recent:bookings.slice(0,8),active:rentals.slice(0,5)};}
+async function dashboard(){
+ const [vehicles,bookings,customers,service,payments,maintenance]=await Promise.all([
+  repo.list('vehicles',{}, {id:-1}),repo.bookingRows(),repo.count('customers'),
+  repo.list('maintenance',{status:'in_progress'}),repo.list('payments'),
+  repo.count('maintenance',{status:{$ne:'done'}})
+ ]);
+ const today=isoDay();const rentals=bookings.filter(b=>b.status==='active');const reserved=bookings.filter(b=>b.status==='reserved');const serviceIds=new Set(service.map(m=>m.vehicle_id));const rented=new Set(rentals.map(b=>b.vehicle_id));const available=vehicles.filter(v=>v.status==='available'&&!rented.has(v.id)&&!serviceIds.has(v.id)).length;const month=today.slice(0,7);const sumMonth=key=>payments.filter(p=>p.paid_at.startsWith(key)).reduce((sum,p)=>sum+p.amount,0);const outstanding=bookings.filter(b=>b.status!=='cancelled').reduce((sum,b)=>sum+Math.max(0,b.base_amount+b.extra_charges-b.paid),0);const series=[];for(let i=5;i>=0;i--){const d=new Date(Date.UTC(Number(today.slice(0,4)),Number(today.slice(5,7))-1-i,1));const key=d.toISOString().slice(0,7);series.push({month:key,revenue:sumMonth(key)});}return{vehicles:vehicles.length,available,on_rent:rentals.length,upcoming:reserved.length,customers,revenue_month:sumMonth(month),outstanding,maintenance_open:maintenance,series,recent:bookings.slice(0,8),active:rentals.slice(0,5)};}
 async function updateFields(table,key,record,allowed){const cols=Object.keys(record).filter(k=>allowed.includes(k));need(cols.length>0,'Nothing to update');await repo.update(table,{id:key},Object.fromEntries(cols.map(k=>[k,record[k]])));}
 function valueSet(b,prev,field,fn){return fn(b[field]??prev?.[field]);}
 async function setConfig(key,val){(await repo.upsertSetting(key,JSON.stringify(val)));}
@@ -65,13 +71,18 @@ async function customerRoute(req,res,url,parts){
     const v=await repo.vehiclePhoto(id(ident));
     if(!v?.photo_data)err('Vehicle photo not found',404);
     const photo=photoFields({photo_data:v.photo_data}).photo_data;
-    res.writeHead(200,{'Content-Type':'image/jpeg','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});
+    const version=v.photo_version||crypto.createHash('sha256').update(photo).digest('hex').slice(0,24);
+    const etag='"'+version+'"';
+    const headers={'Content-Type':'image/jpeg','Cache-Control':url.searchParams.get('v')===version?'private, max-age=86400, immutable':'private, max-age=300',ETag:etag,'X-Content-Type-Options':'nosniff'};
+    if(req.headers['if-none-match']===etag){res.writeHead(304,headers);return res.end();}
+    res.writeHead(200,headers);
     return res.end(Buffer.from(photo.slice('data:image/jpeg;base64,'.length),'base64'));
   }
   if(method==='GET'&&resource==='vehicles'&&!ident){
     const start=url.searchParams.get('start'),end=url.searchParams.get('end');let dates=null;if(start!==null||end!==null)dates=publicDates(start,end);
-    const candidates=await repo.list('vehicles',{status:'available'},{id:-1});const vehicles=[];for(const v of candidates){if(await inService(v.id))continue;if(dates&&((await availability(v.id,dates.start,dates.end))||(await repo.one('bookings',{vehicle_id:v.id,status:'active',end_date:{$lte:isoDay()}}))))continue;const {id,make,model,year,category,daily_rate}=v;vehicles.push({id,make,model,year,category,daily_rate,has_image:!!v.has_image});}
-    return json(res,200,{items:vehicles,currency:(await getConfig()).currency});
+    const [items,config]=await Promise.all([repo.availableVehicles(dates,isoDay()),getConfig()]);
+    const {company,currency,phone,address}=config;
+    return json(res,200,{items,currency,company,phone,address});
   }
   if(method==='POST'&&resource==='signup'&&!ident){
     const b=await body(req),em=email(b.email),pw=password(b.password),name=required(b.name,'Name'),phone=required(b.phone,'Phone',40),address=s(b.address,300);

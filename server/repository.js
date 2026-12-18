@@ -12,13 +12,24 @@ function record(keys,values){return Object.fromEntries(keys.map((k,i)=>[k,values
 async function connect(){if(db&& !connecting)return db;if(connecting)return connecting;connecting=(async()=>{
  const uri=process.env.MONGODB_URI;if(!uri||!/^mongodb(?:\+srv)?:\/\//.test(uri)||/YOUR_PASSWORD|<db_password>/.test(uri))throw Error('Set a valid MONGODB_URI in server environment');
  const {MongoClient}=require('mongodb');client=new MongoClient(uri,{serverSelectionTimeoutMS:10000,maxPoolSize:10});await client.connect();db=client.db(databaseName());await db.command({ping:1});
- for(const n of idTables)await col(n).createIndex({id:1},{unique:true});
- for(const [n,k] of [['users','email'],['customer_accounts','email'],['customer_accounts','customer_id'],['vehicles','registration'],['sessions','token_hash'],['customer_sessions','token_hash'],['settings','key']])await col(n).createIndex({[k]:1},{unique:true});
- for(const n of ['sessions','customer_sessions']){await col(n).createIndex({expiry_date:1},{expireAfterSeconds:0});}
- await col('bookings').createIndex({ref:1},{unique:true,partialFilterExpression:{ref:{$type:'string'}}});
- await col('bookings').createIndex({vehicle_id:1,status:1,start_date:1,end_date:1});await col('bookings').createIndex({customer_id:1});await col('payments').createIndex({booking_id:1});await col('maintenance').createIndex({vehicle_id:1,status:1});await col('expenses').createIndex({vehicle_id:1});
- await col('rate_limits').createIndex({expires_at:1},{expireAfterSeconds:0});
- await col('counters').createIndex({seq:1});
+ // One command per collection, in parallel, including cold serverless starts.
+ const indexes=new Map();
+ function index(name,key,options={}){
+   if(!indexes.has(name))indexes.set(name,[]);
+   indexes.get(name).push({key,...options});
+ }
+ for(const n of idTables)index(n,{id:1},{unique:true});
+ for(const [n,k] of [['users','email'],['customer_accounts','email'],['customer_accounts','customer_id'],['vehicles','registration'],['sessions','token_hash'],['customer_sessions','token_hash'],['settings','key']])index(n,{[k]:1},{unique:true});
+ for(const n of ['sessions','customer_sessions'])index(n,{expiry_date:1},{expireAfterSeconds:0});
+ index('bookings',{ref:1},{unique:true,partialFilterExpression:{ref:{$type:'string'}}});
+ index('bookings',{vehicle_id:1,status:1,start_date:1,end_date:1});
+ index('bookings',{customer_id:1});
+ index('payments',{booking_id:1});
+ index('maintenance',{vehicle_id:1,status:1});
+ index('expenses',{vehicle_id:1});
+ index('rate_limits',{expires_at:1},{expireAfterSeconds:0});
+ index('counters',{seq:1});
+ await Promise.all(Array.from(indexes,([name,specs])=>col(name).createIndexes(specs)));
  await col('locks').updateOne({_id:'writes'},{$setOnInsert:{revision:0}},{upsert:true});return db;
  })();try{return await connecting;}catch(e){if(client)await client.close().catch(()=>{});client=undefined;db=undefined;throw e;}finally{connecting=undefined;}}
 async function close(){if(client)await client.close();client=undefined;db=undefined;connecting=undefined;}
@@ -26,7 +37,7 @@ async function close(){if(client)await client.close();client=undefined;db=undefi
 async function atomic(work){await connect();const session=client.startSession();try{return await session.withTransaction(async()=>context.run(session,async()=>{await col('locks').updateOne({_id:'writes'},{$inc:{revision:1}},opts());return work();}),{readConcern:{level:'snapshot'},writeConcern:{w:'majority'},maxCommitTimeMS:10000});}finally{await session.endSession();}}
 function projection(n){return n==='vehicles'?{_id:0,photo_data:0}:{_id:0};}
 async function one(n,f={}){return col(n).findOne(f,{...opts(),projection:projection(n)});}
-async function vehiclePhoto(id){return col('vehicles').findOne({id},{...opts(),projection:{_id:0,photo_data:1}});}
+async function vehiclePhoto(id){return col('vehicles').findOne({id},{...opts(),projection:{_id:0,photo_data:1,photo_version:1}});}
 async function list(n,f={},sort={},limit=0){let q=col(n).find(f,{...opts(),projection:projection(n)});if(Object.keys(sort).length)q=q.sort(sort);if(limit)q=q.limit(limit);return q.toArray();}
 async function count(n,f={}){return col(n).countDocuments(f,opts());}
 async function countAs(n,f,key){return {[key]:await count(n,f)};}
@@ -56,4 +67,17 @@ async function topVehicles(){const vehicles=await list('vehicles');const booking
 async function statusCounts(){const m=new Map();for(const b of await list('bookings'))m.set(b.status,(m.get(b.status)||0)+1);return [...m].map(([status,count])=>({status,count}));}
 async function userRows(){return (await list('users',{}, {id:1})).map(({id,full_name,email,role,active,created_at})=>({id,name:full_name,email,role,active,created_at}));}
 async function auditRows(){const u=new Map((await list('users')).map(x=>[x.id,x.full_name]));return (await list('audit',{}, {id:-1},100)).map(a=>({...a,actor:u.get(a.user_id)??null}));}
-module.exports={vehiclePhoto,databaseName,connect,close,atomic,throttle,now,record,one,list,count,countAs,sumAs,insert,update,remove,upsertSetting,deleteVehicle,deleteCustomer,adminSession,customerByEmail,customerAuth,bookingRows,bookingRow,customerBookings,vehicleRows,maintenanceRows,paymentRows,expenseRows,topVehicles,statusCounts,userRows,auditRows};
+// Public GET only. Reservations recheck availability inside the write transaction.
+async function availableVehicles(dates,today){
+ const [vehicles,service,booked]=await Promise.all([
+   col('vehicles').find({status:'available'},{projection:{_id:0,id:1,make:1,model:1,year:1,category:1,daily_rate:1,has_image:1,photo_version:1}}).sort({id:-1}).toArray(),
+   col('maintenance').distinct('vehicle_id',{status:'in_progress'}),
+   dates?col('bookings').distinct('vehicle_id',{$or:[
+    {status:{$in:['reserved','active']},start_date:{$lt:dates.end},end_date:{$gt:dates.start}},
+    {status:'active',end_date:{$lte:today}}
+   ]}):[]
+ ]);
+ const blocked=new Set([...service,...booked]);
+ return vehicles.filter(v=>!blocked.has(v.id)).map(v=>({...v,has_image:!!v.has_image}));
+}
+module.exports={availableVehicles,vehiclePhoto,databaseName,connect,close,atomic,throttle,now,record,one,list,count,countAs,sumAs,insert,update,remove,upsertSetting,deleteVehicle,deleteCustomer,adminSession,customerByEmail,customerAuth,bookingRows,bookingRow,customerBookings,vehicleRows,maintenanceRows,paymentRows,expenseRows,topVehicles,statusCounts,userRows,auditRows};
